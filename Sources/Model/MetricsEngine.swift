@@ -221,7 +221,10 @@ final class MetricsEngine: ObservableObject {
     }
 
     private func tick() {
-        let wantsApps = isAppsTabVisible || needsAlertCount
+        // Notifications about busy programs need the program list too, with
+        // the panel shut and no count in the menu bar. Leaving them out meant
+        // the list was never read for them, so those notifications never came.
+        let wantsApps = isAppsTabVisible || needsAlertCount || notifiesAppAlerts
         let limits = alertLimits
         queue.async { [weak self] in
             guard let self else { return }

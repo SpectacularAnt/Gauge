@@ -474,6 +474,21 @@ the limits it uses; the other two are in **Settings > Notifications**:
 | Disk space runs low | less than 10 GB free |
 | The Mac is hot enough to slow down | macOS reports *serious* or *critical* thermal pressure |
 
+Each notification says what is wrong and what is causing it, with the
+numbers:
+
+| Notification | What it tells you |
+| --- | --- |
+| A program over a limit | each figure over your limits, beside the limit (*182% CPU (your limit is 80%)*), how long, and the app it belongs to when the name alone says nothing (*It is part of Google Chrome*) |
+| Low disk space | how full the disk is, how much of it memory moved onto the disk is taking, how much macOS could clear from caches by itself, and where to see the rest |
+| Running hot | the chip's temperature and the programs working hardest, or the overall CPU and GPU load when the program list is not being read |
+| Battery health | its health against your limit, and how many charge cycles it has been through |
+| Drive health | its health against your limit, how much it has written and for how many hours, or each alarm the drive raised itself |
+
+The low-disk message does not list your biggest folders: reading them would
+set off macOS's prompts asking whether Gauge may look in Documents, Desktop and
+Downloads.
+
 Two rules keep this from becoming the thing you learn to ignore:
 
 - **Sustained, never instantaneous.** A limit crossed for one reading is an app

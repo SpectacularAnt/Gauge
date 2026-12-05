@@ -28,6 +28,8 @@ final class AlertWatcher {
         var batteryHealthLimit: Double = 80
         var driveHealth = false
         var driveHealthLimit: Double = 50
+        /// Temperatures in messages follow the Settings choice.
+        var fahrenheit = false
 
         /// Whether two settings differ in their health alerts, which are
         /// remembered separately from the rest.
@@ -79,9 +81,10 @@ final class AlertWatcher {
                   drives: [DriveHealth] = [],
                   limits: AlertLimits,
                   now: Date = Date()) {
+        snapshotSwap = snapshot.memory.swapUsed
         checkApps(apps, limits: limits, now: now)
         checkDisk(snapshot.storage, now: now)
-        checkThermals(system, now: now)
+        checkThermals(system, snapshot: snapshot, apps: apps, now: now)
         checkBatteryHealth(snapshot.power, now: now)
         checkDriveHealth(drives, now: now)
     }
@@ -131,14 +134,50 @@ final class AlertWatcher {
             if let said = lastSaid[name], now.timeIntervalSince(said) < Self.repeatAfter { continue }
             lastSaid[name] = now
 
-            let reasons = app.alerts
-                .sorted { $0.rawValue < $1.rawValue }
-                .map { limits.label(for: $0) }
-                .joined(separator: " and ")
-            let minutes = Int((settings.sustained / 60).rounded())
-            deliver("\(name) is working hard",
-                    "\(reasons) for the last \(minutes) minute\(minutes == 1 ? "" : "s").")
+            let message = Self.appMessage(app, limits: limits, minutes: Int((settings.sustained / 60).rounded()),
+                                          owner: ProcessOwner.find(pid: app.pid,
+                                                                   details: ProcessInspector.details(for: app.pid)))
+            deliver(message.title, message.body)
         }
+    }
+
+    /// What a busy program is doing, in numbers against your limits, and what
+    /// it belongs to, since a name like "mds_stores" says nothing by itself.
+    static func appMessage(_ app: AppRow, limits: AlertLimits, minutes: Int,
+                           owner: ProcessOwner?) -> (title: String, body: String) {
+        // The worst figure leads the title; every limit crossed is listed.
+        let order: [AppAlert] = [.cpu, .gpu, .memory, .power].filter { app.alerts.contains($0) }
+        func reading(_ alert: AppAlert) -> String {
+            switch alert {
+            case .cpu:    return "\(Int(app.cpuPercent.rounded()))% CPU"
+            case .gpu:    return "\(Int(app.gpuPercent.rounded()))% of the GPU"
+            case .memory: return "\(Format.memory(app.memoryBytes)) of memory"
+            case .power:  return "an energy impact of \(Int(app.energyImpact.rounded()))"
+            }
+        }
+        func limit(_ alert: AppAlert) -> String {
+            switch alert {
+            case .cpu:    return "\(Int(limits.cpu))%"
+            case .gpu:    return "\(Int(limits.gpu))%"
+            case .memory: return AlertLimits.describe(limits.memory)
+            case .power:  return "\(Int(limits.power))"
+            }
+        }
+        let title = "\(app.name) is using \(order.first.map(reading) ?? "a lot")"
+        let crossed = order.map { "\(reading($0)) (your limit is \(limit($0)))" }
+        var body = "It has been using \(Self.list(crossed)) for the last \(minutes) "
+            + "minute\(minutes == 1 ? "" : "s")."
+        if let owner, owner.relation != .itself {
+            body += " It is \(owner.description)."
+        }
+        body += " Gauge's Apps tab can show it or quit it."
+        return (title, body)
+    }
+
+    /// "a", "a and b", "a, b and c".
+    static func list(_ items: [String]) -> String {
+        guard items.count > 1 else { return items.first ?? "" }
+        return items.dropLast().joined(separator: ", ") + " and " + (items.last ?? "")
     }
 
     // MARK: - The disk filling up
@@ -152,8 +191,43 @@ final class AlertWatcher {
         }
         if let said = diskSaidAt, now.timeIntervalSince(said) < Self.repeatAfter { return }
         diskSaidAt = now
-        deliver("Disk space is running low",
-                "\(Format.bytes(storage.free)) free of \(Format.bytes(storage.total)).")
+        let message = Self.diskMessage(storage, swapUsed: snapshotSwap, clearable: Self.clearableSpace())
+        deliver(message.title, message.body)
+    }
+
+    /// Swap in use, from the reading being looked at. Set by `evaluate`.
+    private var snapshotSwap: UInt64 = 0
+
+    /// What macOS could free by itself, such as caches it is keeping only
+    /// because there was room: the gap between the free space it reports to
+    /// someone saving something important and the plain free space.
+    static func clearableSpace() -> UInt64 {
+        let values = try? URL(fileURLWithPath: "/").resourceValues(forKeys: [
+            .volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey,
+        ])
+        guard let important = values?.volumeAvailableCapacityForImportantUsage,
+              let plain = values?.volumeAvailableCapacity, important > Int64(plain)
+        else { return 0 }
+        return UInt64(important - Int64(plain))
+    }
+
+    /// Why little free space matters, and what is known about where it went,
+    /// without looking through your folders: that would set off macOS's
+    /// "Gauge would like to access your Documents" prompts.
+    static func diskMessage(_ storage: StorageReading, swapUsed: UInt64,
+                            clearable: UInt64) -> (title: String, body: String) {
+        let title = "Only \(Format.bytes(storage.free)) free on your Mac"
+        var body = "Your disk is \(Int((storage.usedFraction * 100).rounded()))% full, leaving less "
+            + "than the \(Format.bytes(lowDiskBytes, decimals: 0)) macOS needs for updates and for "
+            + "moving memory onto the disk when it runs short."
+        if swapUsed >= 1_073_741_824 {
+            body += " Memory moved onto the disk is taking \(Format.bytes(swapUsed)) of it right now."
+        }
+        if clearable >= 1_073_741_824 {
+            body += " macOS can clear about \(Format.bytes(clearable)) of caches by itself when it needs to."
+        }
+        body += " System Settings > General > Storage shows what is using the space."
+        return (title, body)
     }
 
     // MARK: - Worn parts
@@ -162,16 +236,27 @@ final class AlertWatcher {
         guard settings.batteryHealth, let health = power.healthPercentage else { return }
         let limit = settings.batteryHealthLimit
         if health < limit {
-            sayHealth(key: "battery", now: now,
-                      title: "Battery health is down to \(Int(health.rounded()))%",
-                      body: "That is below your limit of \(Int(limit))%. Apple considers a "
-                          + "battery worn once it holds less than 80% of its original charge.")
+            let message = Self.batteryMessage(health: health, limit: limit, cycles: power.cycleCount)
+            sayHealth(key: "battery", now: now, title: message.title, body: message.body)
         } else if health >= limit + 1 {
             // A battery's estimate wobbles by a point or so after a full
             // charge, so it has to be clearly back above the line before the
             // alert is ready to fire again.
             forgetHealth("battery")
         }
+    }
+
+    static func batteryMessage(health: Double, limit: Double, cycles: Int?) -> (title: String, body: String) {
+        let percent = Int(health.rounded())
+        var body = "It now holds \(percent)% of the charge it held when new, below your limit "
+            + "of \(Int(limit))%."
+        if let cycles {
+            body += " Batteries wear with use, and this one has been through \(Format.count(cycles)) "
+                + "charge cycles."
+        }
+        body += " A worn battery runs down sooner. Apple considers one worn below 80%, and can "
+            + "replace it."
+        return ("Battery health is down to \(percent)%", body)
     }
 
     private func checkDriveHealth(_ drives: [DriveHealth], now: Date) {
@@ -182,24 +267,37 @@ final class AlertWatcher {
 
             // The drive's own alarm comes first and ignores the limit: a
             // drive that says it has gone read-only is in trouble at 99%.
-            if let problem = drive.warnings.first {
-                sayHealth(key: key + ":fault", now: now,
-                          title: "\(drive.name) is reporting a problem",
-                          body: "\(problem). Back it up now.")
+            if !drive.warnings.isEmpty {
+                let message = Self.driveFaultMessage(drive)
+                sayHealth(key: key + ":fault", now: now, title: message.title, body: message.body)
             } else {
                 forgetHealth(key + ":fault")
             }
 
             if Double(drive.healthPercent) < limit {
-                sayHealth(key: key, now: now,
-                          title: "Drive health is down to \(drive.healthPercent)%",
-                          body: "\(drive.name) has used \(drive.percentUsed)% of its rated life, "
-                              + "past your limit of \(Int(limit))%. Keep your backups current "
-                              + "and plan for a replacement.")
+                let message = Self.driveWearMessage(drive, limit: limit)
+                sayHealth(key: key, now: now, title: message.title, body: message.body)
             } else {
                 forgetHealth(key)
             }
         }
+    }
+
+    static func driveFaultMessage(_ drive: DriveHealth) -> (title: String, body: String) {
+        let what = drive.isInternal ? "Your Mac's SSD" : drive.name
+        return ("\(what) is reporting a problem",
+                drive.warnings.map { $0 + "." }.joined(separator: " ")
+                + " The drive raised this alarm itself, which is serious "
+                + "whatever its health percentage. Back up anything important now.")
+    }
+
+    static func driveWearMessage(_ drive: DriveHealth, limit: Double) -> (title: String, body: String) {
+        let what = drive.isInternal ? "Your Mac's SSD" : drive.name
+        return ("\(what) is down to \(drive.healthPercent)% health",
+                "It has used \(drive.percentUsed)% of the writing it is rated for, past your limit "
+                + "of \(Int(limit))% health. SSDs wear out from being written to, and this one has "
+                + "written \(Format.decimalBytes(drive.dataWritten)) over \(Format.count(drive.powerOnHours)) "
+                + "hours. Keep your backups current and plan for a replacement.")
     }
 
     private func sayHealth(key: String, now: Date, title: String, body: String) {
@@ -217,7 +315,7 @@ final class AlertWatcher {
 
     // MARK: - Running hot
 
-    private func checkThermals(_ system: SystemReading, now: Date) {
+    private func checkThermals(_ system: SystemReading, snapshot: Snapshot, apps: [AppRow], now: Date) {
         guard settings.thermal else { return }
         // Only the two states that mean the Mac is slowing itself down. "Warm"
         // is ordinary under any real load and would fire every day.
@@ -228,9 +326,40 @@ final class AlertWatcher {
         }
         if let said = thermalSaidAt, now.timeIntervalSince(said) < Self.repeatAfter { return }
         thermalSaidAt = now
-        let body = system.thermalState == .critical
+        let message = Self.thermalMessage(critical: system.thermalState == .critical,
+                                          snapshot: snapshot, apps: apps,
+                                          fahrenheit: settings.fahrenheit)
+        deliver(message.title, message.body)
+    }
+
+    /// How hot, and the programs doing the most work, which are what is
+    /// heating it. Without the program list (only read while something needs
+    /// it), the overall CPU and GPU load stand in.
+    static func thermalMessage(critical: Bool, snapshot: Snapshot, apps: [AppRow],
+                               fahrenheit: Bool) -> (title: String, body: String) {
+        let title = critical ? "Your Mac is hot and slowing itself down" : "Your Mac is running hot"
+        var body = critical
             ? "macOS is slowing the Mac down to cool it off."
             : "macOS says the Mac is hot and may start slowing down."
-        deliver("Your Mac is running hot", body)
+        if let chip = snapshot.temperatures.hottestDie {
+            body += " The chip is at \(Format.temperature(chip, fahrenheit: fahrenheit))."
+        }
+        let busiest = apps
+            .sorted { $0.cpuPercent + $0.gpuPercent > $1.cpuPercent + $1.gpuPercent }
+            .filter { $0.cpuPercent >= 10 || $0.gpuPercent >= 10 }
+            .prefix(3)
+        if !busiest.isEmpty {
+            let named = busiest.map { app -> String in
+                var parts = ["\(Int(app.cpuPercent.rounded()))% CPU"]
+                if app.gpuPercent >= 10 { parts.append("\(Int(app.gpuPercent.rounded()))% GPU") }
+                return "\(app.name) (\(parts.joined(separator: ", ")))"
+            }
+            body += " Working hardest: \(list(named)). Quitting or pausing the busiest will let it cool."
+        } else {
+            var load = ["the CPU is \(Int((snapshot.cpu.total * 100).rounded()))% busy"]
+            if let gpu = snapshot.gpu.utilization { load.append("the GPU \(Int((gpu * 100).rounded()))%") }
+            body += " Right now \(list(load)). Gauge's Apps tab shows which programs are doing the work."
+        }
+        return (title, body)
     }
 }

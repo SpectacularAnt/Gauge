@@ -235,7 +235,8 @@ final class Preferences: ObservableObject {
                               batteryHealth: notifyBatteryHealth,
                               batteryHealthLimit: batteryHealthLimit,
                               driveHealth: notifyDriveHealth,
-                              driveHealthLimit: driveHealthLimit)
+                              driveHealthLimit: driveHealthLimit,
+                              fahrenheit: useFahrenheit)
     }
 
     /// True when nothing is asking to be notified, which is what lets the
